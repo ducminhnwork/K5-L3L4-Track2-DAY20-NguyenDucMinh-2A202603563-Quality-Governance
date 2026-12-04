@@ -1,3 +1,7 @@
+from datetime import date, datetime, timedelta, timezone
+
+from lib.clock import parse_utc, utc
+
 """S14: lưu giữ dữ liệu (retention) và hạn xử lý yêu cầu của chủ thể dữ liệu.
 
 Căn cứ (đọc docs/LEGAL_NOTES.md, không phải tư vấn pháp lý):
@@ -23,7 +27,18 @@ def contract_retention_days(contract: dict) -> dict:
     Trả {element: số ngày}; element thiếu thì dùng khóa "*". Đơn vị theo UNIT_DAYS
     (1 năm = 365 ngày, ghi rõ giả định). Đơn vị lạ thì ném ValueError.
     """
-    raise NotImplementedError("TODO S14: contract_retention_days")
+    result = {}
+    for item in contract.get("slaProperties") or []:
+        if item.get("property") != "retention":
+            continue
+        unit = str(item.get("unit", "")).lower()
+        if unit not in UNIT_DAYS:
+            raise ValueError(f"Đơn vị retention lạ: {item.get('unit')}")
+        value = item.get("value")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ValueError("Giá trị retention phải là số dương")
+        result[item.get("element") or "*"] = int(value * UNIT_DAYS[unit])
+    return result
 
 
 def retention_plan(assets: list, now: str) -> list:
@@ -39,7 +54,43 @@ def retention_plan(assets: list, now: str) -> list:
     không sớm hơn remediated_at cùng ngày tháng của 5 năm sau. aggregate thiếu retention thì "keep"
     với expires_at None. expires_at dạng "...Z" hoặc None.
     """
-    raise NotImplementedError("TODO S14: retention_plan")
+    current = parse_utc(now)
+
+    def plus_years(moment, years):
+        try:
+            return moment.replace(year=moment.year + years)
+        except ValueError:  # 29/02 sang năm không nhuận
+            return moment.replace(year=moment.year + years, month=3, day=1)
+
+    plan = []
+    for asset in sorted(assets, key=lambda item: item["id"]):
+        kind, days = asset["kind"], asset.get("retention_days")
+        if kind not in ("personal", "breach_record", "aggregate"):
+            raise ValueError(f"Loại tài sản lạ: {kind}")
+        violation = {"id": asset["id"], "action": "policy_violation", "expires_at": None}
+        if days is None:
+            plan.append({"id": asset["id"], "action": "keep", "expires_at": None} if kind == "aggregate" else violation)
+            continue
+        if kind == "breach_record":
+            if not asset.get("remediated_at"):
+                plan.append(violation)
+                continue
+            base = parse_utc(asset["remediated_at"])
+            floor = plus_years(base, BREACH_MIN_YEARS)
+            if base + timedelta(days=days) < floor:
+                plan.append(violation)
+                continue
+            expires = max(base + timedelta(days=days), floor)
+        else:
+            expires = parse_utc(asset["created_at"]) + timedelta(days=days)
+        if expires > current:
+            action = "keep"
+        elif asset.get("legal_hold"):
+            action = "retain_legal_hold"
+        else:
+            action = "purge"
+        plan.append({"id": asset["id"], "action": action, "expires_at": utc(expires)})
+    return plan
 
 
 def dsar_deadlines(request_type: str, received_at: str, holidays: list | None = None,
@@ -50,4 +101,15 @@ def dsar_deadlines(request_type: str, received_at: str, holidays: list | None = 
     - complete_by: cộng số ngày theo lịch của DSAR_RULES, cộng thêm phần gia hạn nếu extended.
     Loại yêu cầu lạ thì ném ValueError. Ngày tính theo UTC để bài kiểm ổn định.
     """
-    raise NotImplementedError("TODO S14: dsar_deadlines")
+    if request_type not in DSAR_RULES:
+        raise ValueError(f"Loại yêu cầu lạ: {request_type}")
+    received = parse_utc(received_at)
+    off = {date.fromisoformat(day) for day in holidays or []}
+    moment, left = received, 2
+    while left:
+        moment += timedelta(days=1)
+        if moment.weekday() < 5 and moment.date() not in off:
+            left -= 1
+    days, extra = DSAR_RULES[request_type]
+    total = days + (extra if extended else 0)
+    return {"respond_by": utc(moment), "complete_by": utc(received + timedelta(days=total))}
