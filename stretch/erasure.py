@@ -20,7 +20,34 @@ def erasure_plan(assets, source, *, effective_date):
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s73 và s75–s77.
     """
-    raise NotImplementedError("TODO S8: erasure_plan")
+    effective = parse_utc(effective_date).isoformat().replace("+00:00", "Z")
+    by_id = {asset["id"]: asset for asset in assets}
+    children = defaultdict(list)
+    for asset in assets:
+        for parent in asset.get("parent_ids", []):
+            children[parent].append(asset["id"])
+    if source not in by_id:
+        raise ValueError(f"Không có tài sản nguồn {source}")
+    actions, seen, queue = [], {source}, deque([source])
+    while queue:
+        asset = by_id[queue.popleft()]
+        for child in sorted(children[asset["id"]]):
+            if child not in seen:
+                seen.add(child)
+                queue.append(child)
+        if asset.get("contains_customer_id") is False:
+            continue
+        owner = asset.get("owner")
+        if not owner:
+            action, reason = "escalate", "MISSING_OWNER"
+        elif asset.get("legal_hold"):
+            action, reason = "retain_legal_hold", "LEGAL_HOLD"
+        else:
+            action, reason = "delete", "ERASURE_REQUEST"
+        actions.append({"asset_id": asset["id"], "action": action, "reason_code": reason,
+                        "effective_date": effective, "owner": owner})
+    audit = [{**row, "event": "ERASURE_DECISION"} for row in actions]
+    return {"actions": actions, "audit": audit}
 
 
 if __name__ == "__main__":
